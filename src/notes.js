@@ -14,6 +14,7 @@ import {
   serverTimestamp,
 } from 'firebase/firestore';
 import { db } from './firebase.js';
+import { notePayload } from './core.js';
 
 function notesRef(uid) {
   return collection(db, 'users', uid, 'notes');
@@ -21,14 +22,7 @@ function notesRef(uid) {
 
 export async function saveNote(uid, note) {
   const ref = await addDoc(notesRef(uid), {
-    title: (note.title || 'Untitled document').slice(0, 120),
-    text: note.text.slice(0, 200000),
-    summary: note.summary,
-    question: note.question || '',
-    answer: note.answer || '',
-    source: note.source || 'UNKNOWN',
-    latencyMs: note.latencyMs || 0,
-    chunks: note.chunks || 1,
+    ...notePayload(note),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });

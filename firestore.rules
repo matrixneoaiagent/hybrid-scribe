@@ -1,18 +1,54 @@
 rules_version = '2';
 
 // Each signed-in user (Google or anonymous) owns exactly one namespace.
+// The client only creates notes; every string and number is bounded so a
+// forged client cannot paste an unbounded blob or spoof the timestamps.
 service cloud.firestore {
   match /databases/{database}/documents {
     match /users/{uid}/notes/{noteId} {
       allow read, delete: if request.auth != null && request.auth.uid == uid;
-      allow create, update: if request.auth != null
+
+      function validNote() {
+        let d = request.resource.data;
+        return d.keys().hasOnly(
+             ['title', 'text', 'summary', 'question', 'answer', 'source', 'answerSource',
+              'latencyMs', 'chunks', 'partial', 'createdAt', 'updatedAt'])
+          && d.title is string
+          && d.title.size() <= 120
+          && d.text is string
+          && d.text.size() <= 200000
+          && d.summary is string
+          && d.summary.size() <= 20000
+          && d.question is string
+          && d.question.size() <= 500
+          && d.answer is string
+          && d.answer.size() <= 5000
+          && d.source is string
+          && d.source.size() <= 20
+          && (!d.keys().hasAny(['answerSource'])
+              || (d.answerSource is string && d.answerSource.size() <= 20))
+          && d.latencyMs is number
+          && d.latencyMs >= 0
+          && d.latencyMs <= 600000
+          && d.chunks is number
+          && d.chunks >= 1
+          && d.chunks <= 100
+          && (!d.keys().hasAny(['partial']) || d.partial is bool)
+          && d.createdAt is timestamp
+          && d.updatedAt is timestamp;
+      }
+
+      allow create: if request.auth != null
         && request.auth.uid == uid
-        && request.resource.data.keys().hasOnly(
-             ['title', 'text', 'summary', 'question', 'answer', 'source', 'latencyMs', 'chunks', 'createdAt', 'updatedAt'])
-        && request.resource.data.title is string
-        && request.resource.data.title.size() <= 120
-        && request.resource.data.text is string
-        && request.resource.data.text.size() <= 200000;
+        && validNote()
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if request.auth != null
+        && request.auth.uid == uid
+        && validNote()
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
     }
   }
 }

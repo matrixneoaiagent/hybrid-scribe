@@ -51,7 +51,7 @@
 
             <div class="dropzone" id="dropzone" tabindex="0" role="button"
                  aria-label="Drop a text file here or click to choose one">
-              <textarea id="doc-text" rows="9" spellcheck="false"
+              <textarea id="doc-text" rows="9" maxlength="200000" spellcheck="false"
                 placeholder="Paste a document here, or drop a .txt / .md / .csv file…"></textarea>
             </div>
             <div class="dropzone-hint" id="drop-hint">Drop a .txt, .md, .csv or .json file — or paste above</div>
@@ -90,7 +90,7 @@
             <div class="ask">
               <h3>Ask about this document</h3>
               <div class="row">
-                <input id="question" type="text" placeholder="What did they conclude about the roost?" />
+                <input id="question" type="text" maxlength="500" placeholder="What did they conclude about the roost?" />
                 <button id="ask" class="secondary" type="button">Ask</button>
               </div>
               <div class="answer" id="answer" hidden>
@@ -110,17 +110,19 @@
             <h2>How the hybrid policy works</h2>
             <ol class="steps">
               <li>
-                <strong>Try the device first.</strong> Firefox AI Logic asks Chrome for a Gemini Nano
-                session (<code>PREFER_ON_DEVICE</code>). If the model is present, the text never leaves
-                the machine and costs nothing.
+                <strong>Try the device first.</strong> Firebase AI Logic asks Chrome for a Gemini Nano
+                session (<code>PREFER_ON_DEVICE</code>). If the model is present and the request fits, the
+                text never leaves the machine and costs nothing.
               </li>
               <li>
-                <strong>Fall back, don't fail.</strong> No model, no download, or a document larger than
-                the 9,216-token on-device window → the same call is served by Gemini in the cloud.
+                <strong>Fall back, don't fail.</strong> In the default hybrid mode, no model, no download, or a
+                chunk larger than the 9,216-token on-device window → the same call is served by Gemini in the
+                cloud. <code>ONLY_ON_DEVICE</code> is the exception: it fails loudly instead of falling back.
               </li>
               <li>
-                <strong>Say which one happened.</strong> Every response carries
-                <code>inferenceSource</code>; the badge above is read straight from it, never guessed.
+                <strong>Say which one happened.</strong> Each call carries
+                <code>inferenceSource</code>; a multi-call badge is derived from those fields, never
+                guessed. A failed call is labelled as failed and is never counted as a model path.
               </li>
             </ol>
             <p class="muted">
@@ -167,10 +169,10 @@
             <h2>Debug</h2>
             <label class="checkline">
               <input id="force-device" type="checkbox" />
-              <span>Force <code>PREFER_ON_DEVICE</code> for the next request</span>
+              <span>Force <code>PREFER_ON_DEVICE</code> while checked</span>
             </label>
             <p class="fineprint">
-              Used for the demo on machines without Gemini Nano: the request explicitly asks for the
+              Used for the demo on machines without Gemini Nano: every request explicitly asks for the
               device path, and the UI shows the fallback to cloud.
             </p>
             <pre class="log" id="debug-log"></pre>
@@ -258,7 +260,7 @@
 
     <footer class="footer">
       <span>Hybrid Scribe · Firebase AI Logic hybrid inference</span>
-      <span id="footer-build">v0.2.0</span>
+      <span id="footer-build">v0.2.1</span>
     </footer>
 
     <script type="module" src="/src/main.js"></script>

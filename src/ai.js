@@ -4,9 +4,19 @@
 // Gemini Nano session and transparently falls back to the cloud-hosted model
 // when the device has none (or the document exceeds the ~9,216-token on-device
 // window). `response.inferenceSource` reports which path actually answered.
+//
+// Source aggregation and chunking live in ./core.js so they can be tested
+// without a browser or a Firebase project.
 
 import { getAI, getGenerativeModel, GoogleAIBackend, InferenceMode } from 'firebase/ai';
 import { app } from './firebase.js';
+import {
+  SOURCE,
+  chunkDocument,
+  mergeSources,
+  normalizeSource,
+  selectContext,
+} from './core.js';
 
 const ai = getAI(app, { backend: new GoogleAIBackend() });
 
@@ -57,120 +67,74 @@ export async function warmDeviceModel(model, onProgress) {
   return p;
 }
 
+function shouldWarmDevice(mode) {
+  // `ONLY_IN_CLOUD` must not warm or download the device model from our side:
+  // no prompt, no download, no local session.
+  return mode !== InferenceMode.ONLY_IN_CLOUD;
+}
+
+// PREFER_* modes warm the device in the background so the first request can
+// fall back to cloud while a model downloads. ONLY_ON_DEVICE awaits the
+// initialization instead: a missing model must fail loudly, and a machine that
+// has the model must actually use it rather than racing the first request.
+async function prepareDevice(model, mode, onProgress) {
+  if (!shouldWarmDevice(mode)) return;
+  if (mode === InferenceMode.ONLY_ON_DEVICE) {
+    await warmDeviceModel(model, (progress) => {
+      const pct = Math.max(0, Math.min(100, Math.round((Number(progress) || 0) * 100)));
+      onProgress?.({
+        phase: 'device',
+        done: pct,
+        total: 100,
+        label: `Preparing the on-device model ${pct}%`,
+      });
+    });
+    return;
+  }
+  warmDeviceModel(model).catch(() => {});
+}
+
 async function runOnce(model, prompt, label = 'call') {
   const started = performance.now();
   const result = await model.generateContent(prompt);
   const response = result.response;
   const latencyMs = Math.round(performance.now() - started);
   // The SDK reports 'on_device' | 'in_cloud' (lowercase); normalise for the UI.
-  const source = String(response.inferenceSource || 'UNKNOWN').toUpperCase();
+  // An unrecognised value stays UNKNOWN rather than being guessed.
+  const source = normalizeSource(response.inferenceSource);
   const text = response.text().trim();
+  if (!text) {
+    throw new Error('The model returned an empty response.');
+  }
+  if (source === SOURCE.UNKNOWN && response.inferenceSource != null) {
+    console.debug(`[ai] ${label}: unrecognised inferenceSource=${String(response.inferenceSource)}`);
+  }
   console.debug(`[ai] ${label}: ${source} in ${latencyMs}ms (${text.length} chars)`);
   return { text, source, latencyMs };
 }
 
-// ── chunking ───────────────────────────────────────────────────────────────
-// Character-based on purpose: token counts differ between on-device and cloud
-// models, and countTokens() is not supported by hybrid inference.
-export function chunkDocument(text, chunkSize) {
-  const clean = text.replace(/\r\n/g, '\n').trim();
-  if (clean.length <= chunkSize) return [clean];
-
-  const paragraphs = clean.split(/\n{2,}/);
-  const chunks = [];
-  let current = '';
-
-  const push = () => {
-    if (current.trim()) chunks.push(current.trim());
-    current = '';
-  };
-
-  for (const para of paragraphs) {
-    if (para.length > chunkSize) {
-      // Split an oversized paragraph on sentence boundaries, then hard-split.
-      const sentences = para.match(/[^.!?]+[.!?]+|\S[^.!?]*$/g) || [para];
-      for (const sentence of sentences) {
-        if ((current + sentence).length > chunkSize) push();
-        if (sentence.length > chunkSize) {
-          for (let i = 0; i < sentence.length; i += chunkSize) {
-            chunks.push(sentence.slice(i, i + chunkSize).trim());
-          }
-        } else {
-          current += sentence;
-        }
-      }
-      continue;
-    }
-    if ((current + '\n\n' + para).length > chunkSize) push();
-    current += (current ? '\n\n' : '') + para;
-  }
-  push();
-  return chunks.filter(Boolean);
-}
-
-// Cheap lexical ranking for question grounding — no embeddings, no extra cost.
-const STOPWORDS = new Set(
-  'the a an and or but of to in on for with about from by is are was were be been it its this that these those as at into than then so if not no do does did can could should would will what when where which who whom why how many much'.split(
-    ' ',
-  ),
-);
-
-function scoreChunk(chunk, terms) {
-  const haystack = chunk.toLowerCase();
-  let score = 0;
-  for (const term of terms) {
-    if (!term) continue;
-    let idx = haystack.indexOf(term);
-    while (idx !== -1) {
-      score += 1;
-      idx = haystack.indexOf(term, idx + term.length);
-    }
-  }
-  return score;
-}
-
-export function selectContext(chunks, question, budget) {
-  const terms = question
-    .toLowerCase()
-    .split(/[^a-z0-9']+/)
-    .filter((t) => t.length > 2 && !STOPWORDS.has(t));
-
-  const ranked = chunks
-    .map((chunk, index) => ({ chunk, index, score: terms.length ? scoreChunk(chunk, terms) : 0 }))
-    .sort((a, b) => b.score - a.score || a.index - b.index);
-
-  const picked = [];
-  let used = 0;
-  for (const item of ranked) {
-    if (used + item.chunk.length > budget && picked.length) break;
-    picked.push(item);
-    used += item.chunk.length;
-    if (used >= budget) break;
-  }
-  picked.sort((a, b) => a.index - b.index);
-  return { context: picked.map((p) => p.chunk).join('\n\n'), indices: picked.map((p) => p.index) };
-}
-
 // ── higher-level operations ────────────────────────────────────────────────
-function mergeSources(sources) {
-  const unique = [...new Set(sources.filter(Boolean))];
-  if (unique.length === 0) return 'UNKNOWN';
-  if (unique.length === 1) return unique[0];
-  return 'MIXED';
-}
-
 export async function summarizeDocument({ text, mode, chunkSize, maxChunks, style = 'bullets', onProgress }) {
   const allChunks = chunkDocument(text, chunkSize);
-  const truncated = allChunks.length > maxChunks;
-  const chunks = allChunks.slice(0, maxChunks);
+  if (allChunks.length === 0) {
+    const err = new Error('The document is empty.');
+    err.code = 'hybrid/empty-document';
+    throw err;
+  }
+
+  const chunkLimit = Math.max(1, Math.floor(Number(maxChunks) || 6));
+  const truncated = allChunks.length > chunkLimit;
+  const chunks = allChunks.slice(0, chunkLimit);
   const model = buildModel(mode, { temperature: 0.35 });
-
-  // Kick off the device model download without blocking the first request.
-  warmDeviceModel(model).catch(() => {});
-
   const started = performance.now();
+
+  // Kick off the device model download without blocking the first request in
+  // hybrid modes. ONLY_ON_DEVICE awaits it and fails loudly if it cannot.
+  await prepareDevice(model, mode, onProgress);
+
   const calls = [];
-  const chunkSummaries = [];
+  const summaries = new Map();
+  let firstError = null;
 
   for (let i = 0; i < chunks.length; i += 1) {
     onProgress?.({
@@ -185,60 +149,107 @@ export async function summarizeDocument({ text, mode, chunkSize, maxChunks, styl
       `PART ${i + 1}/${chunks.length}\n${chunks[i]}`;
     try {
       const out = await runOnce(model, prompt, `map ${i + 1}/${chunks.length}`);
-      calls.push(out);
-      chunkSummaries.push(out.text);
+      calls.push({ ...out, phase: 'map' });
+      summaries.set(i, out.text);
     } catch (err) {
-      calls.push({ source: 'ERROR', latencyMs: 0, text: '', error: String(err?.message || err) });
-      chunkSummaries.push(`(part ${i + 1} failed: ${err?.message || err})`);
+      calls.push({
+        source: SOURCE.ERROR,
+        latencyMs: 0,
+        text: '',
+        phase: 'map',
+        error: String(err?.message || err),
+        errorCode: err?.code || '',
+      });
+      if (!firstError) firstError = err;
     }
   }
 
-  const failures = calls.filter((c) => c.source === 'ERROR');
-  if (failures.length === calls.length) {
-    const err = new Error(failures[0].error || 'All inference calls failed');
-    err.code = 'hybrid/all-failed';
+  const mapFailures = chunks.length - summaries.size;
+  if (summaries.size === 0) {
+    const err = new Error(firstError?.message || 'All inference calls failed');
+    err.code = firstError?.code || 'hybrid/all-failed';
+    err.cause = firstError;
     throw err;
   }
 
+  const successful = [...summaries.entries()].sort((a, b) => a[0] - b[0]);
   let finalText;
-  if (chunks.length === 1) {
-    finalText = chunkSummaries[0];
+  let reduceFailed = false;
+
+  if (successful.length === 1) {
+    // One part is already a complete summary of the part that worked; calling
+    // the reduce model again would only add latency and cost.
+    finalText = successful[0][1];
   } else {
-    onProgress?.({ phase: 'reduce', done: chunks.length, total: chunks.length + 1, label: 'Merging summaries' });
+    onProgress?.({
+      phase: 'reduce',
+      done: chunks.length,
+      total: chunks.length + 1,
+      label: 'Merging summaries',
+    });
     const reducePrompt =
       `Merge these partial summaries into one set of at most 8 ${style === 'prose' ? 'sentences' : 'bullet points'}. ` +
       `Remove duplicates, keep all names, numbers and dates, and note any disagreement between parts. ` +
-      `Reply with the merged summary only.\n\n${chunkSummaries
-        .map((s, i) => `PART ${i + 1}:\n${s}`)
+      `Reply with the merged summary only.\n\n${successful
+        .map(([i, s]) => `PART ${i + 1}/${chunks.length}:\n${s}`)
         .join('\n\n')}`;
     try {
       const reduced = await runOnce(model, reducePrompt, 'reduce');
-      calls.push(reduced);
+      calls.push({ ...reduced, phase: 'reduce' });
       finalText = reduced.text;
     } catch (err) {
-      finalText = chunkSummaries.join('\n\n');
+      reduceFailed = true;
+      calls.push({
+        source: SOURCE.ERROR,
+        latencyMs: 0,
+        text: '',
+        phase: 'reduce',
+        error: String(err?.message || err),
+        errorCode: err?.code || '',
+      });
+      // Degrade honestly: keep the successful part summaries instead of
+      // silently pretending the merge succeeded.
+      finalText = successful.map(([, s]) => s).join('\n\n');
     }
   }
 
   const totalLatency = Math.round(performance.now() - started);
+  const failedCalls = calls.filter((c) => c.source === SOURCE.ERROR).length;
   return {
     summary: finalText,
     source: mergeSources(calls.map((c) => c.source)),
-    perCall: calls.map((c) => ({ source: c.source, latencyMs: c.latencyMs })),
+    perCall: calls.map((c) => ({
+      source: c.source,
+      latencyMs: c.latencyMs,
+      phase: c.phase,
+      error: c.error,
+    })),
     latencyMs: totalLatency,
     chunks: chunks.length,
     totalChunks: allChunks.length,
     truncated,
     requestedMode: mode,
+    failedCalls,
+    mapFailures,
+    reduceFailed,
+    partial: failedCalls > 0,
   };
 }
 
-export async function askQuestion({ text, question, mode, chunkSize, maxChunks, contextChars, onProgress }) {
+export async function askQuestion({ text, question, mode, chunkSize, contextChars, onProgress }) {
   const allChunks = chunkDocument(text, chunkSize);
-  const chunks = allChunks.slice(0, Math.max(maxChunks, 4));
-  const { context, indices } = selectContext(chunks, question, contextChars);
+  if (allChunks.length === 0) {
+    const err = new Error('The document is empty.');
+    err.code = 'hybrid/empty-document';
+    throw err;
+  }
+
+  // Rank ALL chunks, not just the summarised prefix: a question about the end
+  // of a long document must still find its excerpt. The context budget keeps
+  // the request bounded.
+  const { context, indices } = selectContext(allChunks, question, contextChars);
   const model = buildModel(mode, { temperature: 0.2 });
-  warmDeviceModel(model).catch(() => {});
+  await prepareDevice(model, mode, onProgress);
   onProgress?.({ phase: 'ask', done: 0, total: 1, label: 'Answering from the document' });
 
   const prompt =
@@ -248,7 +259,7 @@ export async function askQuestion({ text, question, mode, chunkSize, maxChunks, 
     `QUESTION: ${question}\n\nEXCERPTS:\n${context}`;
 
   const out = await runOnce(model, prompt, 'ask');
-  return { ...out, usedChunks: indices };
+  return { ...out, usedChunks: indices, totalChunks: allChunks.length };
 }
 
-export { ON_DEVICE_TOKEN_BUDGET, CLOUD_MODEL };
+export { ON_DEVICE_TOKEN_BUDGET, CLOUD_MODEL, chunkDocument, mergeSources, normalizeSource, selectContext };

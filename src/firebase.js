@@ -64,12 +64,17 @@ export const db = initializeFirestore(
 );
 
 export function signIn() {
-  return new Promise((resolve) => {
-    onAuthStateChanged(auth, (user) => {
-      if (user) resolve(user);
+  return new Promise((resolve, reject) => {
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      if (user) {
+        unsubscribe();
+        resolve(user);
+      }
     });
     signInAnonymously(auth).catch((err) => {
+      unsubscribe();
       console.warn('[auth] anonymous sign-in failed', err?.code, err?.message);
+      reject(err);
     });
   });
 }

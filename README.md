@@ -39,10 +39,15 @@ that has it (device) — without two code paths in the UI.
 - **Ask questions** — grounded in the most relevant chunks, with an explicit "the document does not
   say" instruction instead of invented answers.
 - **See the path** — a badge per response (`on-device` / `in cloud` / `mixed paths`) read from
-  `response.inferenceSource`, plus total and per-call latency.
+  `response.inferenceSource`, plus total and per-call latency. Failed calls are counted and labelled
+  in the detail line (a completely failed answer gets a **failed** badge) and are never counted as a
+  model path.
 - **Keep notes** — saved to **Cloud Firestore** under the visitor's anonymous user id, listed in the
   sidebar, restorable with one click, deletable.
-- **Works offline** — Firestore's IndexedDB cache keeps saved notes readable without a network.
+- **Reads saved notes offline** — a service worker caches the app shell, and Firestore's IndexedDB
+  cache keeps saved notes readable after a reload with no network. Saving while offline writes to the
+  local cache, is labelled **Saved offline**, and syncs when the network returns. AI calls still need
+  the cloud unless Gemini Nano is available.
 - **Explains itself** — a built-in *How it works* page with the hybrid diagram and the limits.
 
 Screenshots live in [`docs/screenshots/`](docs/screenshots).
@@ -55,9 +60,12 @@ Screenshots live in [`docs/screenshots/`](docs/screenshots).
 index.html                  shell, Scribe + How it works views
 src/firebase.js             app, App Check, anonymous Auth, Firestore (IndexedDB cache), Remote Config
 src/ai.js                   hybrid model, chunking, map/reduce summary, grounded Q&A
+src/core.js                 pure chunking, ranking, source and error helpers (unit tested)
 src/notes.js                Firestore CRUD for users/{uid}/notes
 src/main.js                 UI state, badges, latency, debug panel
 src/firebase-config.js      public web config (identifiers, not secrets)
+public/sw.js                app-shell cache for offline reloads
+test/core.test.js           Node unit tests for the pure helpers
 firestore.rules             owner-only access, bounded fields and sizes
 firebase.json               Hosting (dist/) + Firestore rules
 ```
@@ -89,20 +97,26 @@ result.response.inferenceSource;                  // 'on_device' | 'in_cloud'
 - In `ONLY_ON_DEVICE` mode the request fails loudly instead of falling back, which is how the
   no-model case is surfaced for testing.
 - The SDK's `inferenceSource` is normalised to `ON_DEVICE` / `IN_CLOUD`; a multi-call document that
-  mixes paths reports `MIXED`, and the detail line shows the per-call split.
+  mixes successful paths reports `MIXED`, and the detail line shows the per-call split. Failed calls
+  are counted separately and never turn a cloud-only run into `MIXED`.
+- Partial runs are labelled as partial. A failed map call is left out of the reduce prompt instead of
+  injecting its error text into the summary; a failed reduce falls back to the successful part
+  summaries and says so.
 
 ### Chunking and reduce
 
 `chunk_size` (default 1800 chars) and `max_chunks` (default 6) come from Remote Config. Paragraphs
 are packed greedily; oversized paragraphs are split on sentence boundaries. Each chunk is summarised
 (the *map* step), then a single *reduce* prompt merges the partial summaries, keeping names, numbers
-and dates. Documents longer than `chunk_size × max_chunks` are truncated with a visible notice.
+and dates. Documents longer than `chunk_size × max_chunks` have their **summary** truncated with a
+visible notice; questions still rank every chunk, including the tail.
 
 ### Grounded Q&A
 
-The question is tokenised, stop-worded and scored against the chunks (term frequency, no embeddings,
-no extra cost). The best chunks are packed up to `qa_context_chars` and sent with an instruction to
-answer only from those excerpts — or to say that the document does not say.
+The question is tokenised, stop-worded and scored against **every chunk** (term frequency, no
+embeddings, no extra cost) — not just the summarised prefix, so a fact near the end of a long
+document is still found. The best chunks are packed up to `qa_context_chars` and sent with an
+instruction to answer only from those excerpts — or to say that the document does not say.
 
 ---
 
@@ -111,7 +125,7 @@ answer only from those excerpts — or to say that the document does not say.
 | Service | Used for | Code |
 |---|---|---|
 | **AI Logic (hybrid inference)** | every summary, reduce and question call | `src/ai.js` |
-| **App Check** | attests requests to the Gemini API; debug token for local/dev, Fraudd Defence/reCAPTCHA for a public build | `src/firebase.js` |
+| **App Check** | attests requests to the Gemini API; debug token for local/dev, Fraud Defense/reCAPTCHA for a public build | `src/firebase.js` |
 | **Authentication** | anonymous session → private Firestore namespace, no sign-up | `src/firebase.js` |
 | **Cloud Firestore** | `users/{uid}/notes` documents + IndexedDB offline cache | `src/notes.js` |
 | **Remote Config** | `chunk_size`, `max_chunks`, `hybrid_policy`, `qa_context_chars`, `summary_style` | `src/firebase.js` |
@@ -131,6 +145,8 @@ Chrome 139+ on Windows/macOS/ChromeOS if you want the on-device path.
 npm install
 cp .env.local.example .env.local     # add your App Check debug token
 npm run dev                          # http://localhost:5173
+npm test                             # unit tests, no browser required
+npm run build
 ```
 
 ### 1. Firebase project
@@ -195,11 +211,19 @@ request correctly falls back to the cloud.
   keeps cost predictable.
 - `countTokens()` is not supported by hybrid inference (counts differ per path), so chunking is
   character-based.
+- Summary and Q&A are independent: a document longer than the summary cap is still fully searchable
+  for questions, because Q&A ranks every chunk before packing the context budget.
+- Partial failures are reported as partial. A failed map call is left out of the reduce prompt, and a
+  failed reduce falls back to the successful part summaries; the badge only describes calls that
+  actually answered.
+- Grounding is an instruction, not a hard guarantee: a document containing adversarial
+  prompt-injection text can still steer the model. The excerpt budget limits what is sent, not what
+  the model chooses to obey.
 - Console AI monitoring only records cloud inference; the UI is the source of truth for the path.
 - The public demo uses an App Check **debug token** (explicitly allowed by the hackathon rules). A
-  production build should register Fraud Defence / reCAPTCHA and set `VITE_RECAPTCHA_SITE_KEY`.
-- Anonymous accounts expire with the browser profile; notes are per-session by design. Linking a
-  Google account would be the next step for durable libraries.
+  production build should register Fraud Defense / reCAPTCHA and set `VITE_RECAPTCHA_SITE_KEY`.
+- Anonymous accounts live in the browser profile; clearing site storage or signing out loses the
+  notes. Linking a Google account would be the next step for durable libraries.
 
 ---
 
@@ -207,7 +231,15 @@ request correctly falls back to the cloud.
 
 Documents are only persisted when you press **Save to Firestore**, under your anonymous uid, and are
 deletable from the sidebar. When a request is served on-device, the text is not sent to Google; when
-it is served in the cloud, it goes to the Gemini API under the project's quota.
+it is served in the cloud, it goes to the Gemini API under the project's quota. The service worker
+caches only the app shell (HTML, CSS, JS) — never Gemini requests, Firestore documents or note text.
+Firestore keeps its own IndexedDB cache for saved notes.
+
+---
+
+## AI usage
+
+Development-assistant disclosure: [`AI_USAGE.md`](AI_USAGE.md).
 
 ---
 

@@ -6,6 +6,7 @@
 import { appCheckStatus, signIn, loadRemoteConfig } from './firebase.js';
 import { summarizeDocument, askQuestion, MODES, CLOUD_MODEL, ON_DEVICE_TOKEN_BUDGET } from './ai.js';
 import { saveNote, watchNotes, removeNote } from './notes.js';
+import { friendlyError, normalizeAvailability, normalizeSource, policyToMode } from './core.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -61,15 +62,25 @@ const el = {
 const state = {
   user: null,
   config: null,
-  last: null, // { title, text, summary, source, latencyMs, chunks, question, answer }
+  last: null, // { title, text, summary, source, answerSource, latencyMs, chunks, question, answer }
   busy: false,
   forceDevice: false,
   appCheck: 'not initialised',
+  authError: null,
+  device: { promptApi: null, availability: 'unknown', note: '' },
 };
 
 const params = new URLSearchParams(location.search);
-const debugMode = params.get('debug') === '1' || params.has('force-device');
+const debugMode = params.get('debug') === '1' || params.has('force-device') || params.has('force');
 state.forceDevice = params.get('force-device') === '1' || params.get('force') === 'on-device';
+
+// Keep the direct Prompt API calls consistent with the model the SDK uses:
+// text in, text out, English. Passing this to availability() also avoids
+// Chrome's "no output language specified" warning.
+const DEVICE_OPTIONS = {
+  expectedInputs: [{ type: 'text', languages: ['en'] }],
+  expectedOutputs: [{ type: 'text', languages: ['en'] }],
+};
 
 // ── small helpers ─────────────────────────────────────────────────────────
 const fmtMs = (ms) => (ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${ms} ms`);
@@ -77,9 +88,11 @@ const fmtDate = (d) =>
   d ? d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
 
 function badgeKind(source) {
-  if (source === 'ON_DEVICE') return 'device';
-  if (source === 'IN_CLOUD') return 'cloud';
-  if (source === 'MIXED') return 'mixed';
+  const normalised = normalizeSource(source);
+  if (normalised === 'ON_DEVICE') return 'device';
+  if (normalised === 'IN_CLOUD') return 'cloud';
+  if (normalised === 'MIXED') return 'mixed';
+  if (normalised === 'ERROR') return 'error';
   return 'unknown';
 }
 
@@ -89,14 +102,20 @@ function labelFor(source) {
       ON_DEVICE: 'on-device',
       IN_CLOUD: 'in cloud',
       MIXED: 'mixed paths',
+      ERROR: 'failed',
       UNKNOWN: 'unknown',
-    }[source] || source || 'unknown'
+    }[normalizeSource(source)] || 'unknown'
   );
 }
 
 function setBadge(node, source) {
   node.className = `badge ${badgeKind(source)}`;
   node.textContent = labelFor(source);
+}
+
+function clearBadge(node) {
+  node.className = 'badge unknown';
+  node.textContent = '—';
 }
 
 function debug(msg) {
@@ -117,6 +136,26 @@ function updateDocStats() {
   if (!el.docTitle.value && chars === 0) el.docTitle.placeholder = 'e.g. Field notes — Kilkenny bat survey';
 }
 
+// A summary belongs to the exact text it was generated from. If the document
+// changes, detach it rather than letting Ask/Save silently use the old text.
+function markDocumentChanged() {
+  if (!state.last || el.docText.value === state.last.text) return;
+  state.last = null;
+  el.resultCard.hidden = true;
+  el.save.disabled = true;
+  clearBadge(el.summaryBadge);
+  clearBadge(el.answerBadge);
+  el.summaryLatency.textContent = '';
+  el.summaryPath.textContent = '';
+  el.summaryBody.textContent = '';
+  el.answerLatency.textContent = '';
+  el.answerText.textContent = '';
+  el.answer.hidden = true;
+  el.answerEmpty.hidden = true;
+  el.composeStatus.textContent = 'Document changed — summarise again before asking or saving.';
+  debug('document changed; previous summary detached');
+}
+
 // ── boot ──────────────────────────────────────────────────────────────────
 function switchView(name) {
   document.querySelectorAll('.tab').forEach((tab) => {
@@ -131,7 +170,7 @@ document.querySelectorAll('.tab').forEach((tab) => {
   tab.addEventListener('click', () => switchView(tab.dataset.view));
 });
 
-el.footerBuild.textContent = `v0.2.0 · ${new Date().getFullYear()}`;
+el.footerBuild.textContent = `v0.2.1 · ${new Date().getFullYear()}`;
 
 state.appCheck = appCheckStatus;
 el.appcheckState.textContent = state.appCheck;
@@ -149,10 +188,16 @@ signIn().then((user) => {
     (notes) => renderNotes(notes),
     (err) => {
       console.warn('[notes] snapshot failed', err);
+      el.notesEmpty.hidden = false;
       el.notesEmpty.textContent = `Could not load saved documents (${err?.code || 'error'}).`;
     },
   );
   addEventListener('pagehide', unsub, { once: true });
+}).catch((err) => {
+  state.authError = err;
+  el.authLabel.textContent = 'offline (no session)';
+  el.authState.textContent = err?.code || 'anonymous sign-in failed';
+  debug(`Auth error: ${err?.code || ''} ${err?.message || err}`);
 });
 
 // Remote Config: drives chunking + default policy.
@@ -160,51 +205,122 @@ loadRemoteConfig().then((config) => {
   state.config = config;
   el.rcChunk.textContent = `${config.chunkSize} chars`;
   el.rcMax.textContent = String(config.maxChunks);
-  el.rcPolicy.textContent = config.policy;
   el.rcQa.textContent = `${config.qaContextChars} chars`;
   el.rcMeta.textContent = `${config.status} · ${config.fetchedInMs} ms`;
-  el.mode.value = config.policy === 'prefer_in_cloud' ? 'PREFER_IN_CLOUD' : 'PREFER_ON_DEVICE';
+
+  // Map every documented policy, not only prefer_in_cloud. An unknown value
+  // is surfaced instead of silently becoming device-first.
+  const modeKey = policyToMode(config.policy, null);
+  if (modeKey) {
+    el.mode.value = modeKey;
+    el.rcPolicy.textContent = config.policy;
+  } else {
+    el.mode.value = 'PREFER_ON_DEVICE';
+    el.rcPolicy.textContent = `${config.policy || '(empty)'} (unrecognised)`;
+    debug(`Remote Config policy "${config.policy}" is not recognised; using device-first`);
+  }
   updatePolicyLine();
+  updateDeviceNote();
   debug(`Remote Config: ${config.status} chunk=${config.chunkSize} max=${config.maxChunks} policy=${config.policy}`);
 });
 
 function updatePolicyLine() {
   const c = state.config;
   if (!c) return;
+  const mode = selectedMode();
+  const policy =
+    mode === 'ONLY_IN_CLOUD'
+      ? 'cloud only'
+      : mode === 'PREFER_IN_CLOUD'
+        ? 'cloud first'
+        : mode === 'ONLY_ON_DEVICE'
+          ? 'device only'
+          : 'device first';
   el.policyLine.textContent =
-    `Policy: ${el.mode.value === 'ONLY_IN_CLOUD' ? 'cloud only' : el.mode.value === 'PREFER_IN_CLOUD' ? 'cloud first' : 'device first'} · ` +
-    `chunks of ${c.chunkSize} chars, max ${c.maxChunks} · on-device window ${ON_DEVICE_TOKEN_BUDGET.toLocaleString()} tokens`;
+    `Policy: ${policy} · ` +
+    `chunks of ${c.chunkSize} chars, summary cap ${c.maxChunks} · on-device window ${ON_DEVICE_TOKEN_BUDGET.toLocaleString()} tokens`;
 }
-el.mode.addEventListener('change', updatePolicyLine);
+
+function selectedMode() {
+  return state.forceDevice ? 'PREFER_ON_DEVICE' : el.mode.value;
+}
+
+// The device note must agree with the selected mode. "Requests fall back to
+// the cloud" is false in ONLY_ON_DEVICE mode, where the request fails loudly.
+function updateDeviceNote() {
+  const mode = selectedMode();
+  const onlyDevice = mode === 'ONLY_ON_DEVICE';
+  const cloudOnly = mode === 'ONLY_IN_CLOUD';
+  const preferCloud = mode === 'PREFER_IN_CLOUD';
+  const availability = state.device.availability;
+
+  if (state.device.promptApi === null) {
+    el.deviceNote.textContent = 'Checking whether this browser can run Gemini Nano…';
+    return;
+  }
+
+  if (!state.device.promptApi) {
+    el.deviceNote.textContent = onlyDevice
+      ? 'This browser has no Chrome Prompt API. On-device-only requests will fail; choose a hybrid or cloud mode.'
+      : 'This browser has no Chrome Prompt API. Every request will be served by Gemini in the cloud.';
+    return;
+  }
+
+  if (availability === 'downloadable') {
+    el.deviceNote.textContent = onlyDevice
+      ? 'The on-device model is downloadable but not installed. On-device-only requests will fail until you download it.'
+      : 'The on-device model can be downloaded (a few hundred MB, one time). Requests use the cloud until it is ready.';
+  } else if (availability === 'downloading') {
+    el.deviceNote.textContent = onlyDevice
+      ? 'The on-device model is still downloading. On-device-only requests will fail until it finishes.'
+      : 'Model download in progress — requests use the cloud until it finishes.';
+  } else if (availability === 'available') {
+    if (cloudOnly) {
+      el.deviceNote.textContent = 'The on-device model is ready, but this mode uses Gemini in the cloud only.';
+    } else if (preferCloud) {
+      el.deviceNote.textContent = 'The on-device model is ready as a fallback if the cloud is unavailable.';
+    } else {
+      el.deviceNote.textContent = 'On-device model ready. Requests marked “on-device” never leave this machine.';
+    }
+  } else if (availability === 'unavailable') {
+    el.deviceNote.textContent = onlyDevice
+      ? 'Chrome reports the on-device model as unavailable. On-device-only requests will fail; choose a hybrid or cloud mode.'
+      : 'Chrome reports the on-device model as unavailable on this build. Requests are served by Gemini in the cloud.';
+  } else {
+    el.deviceNote.textContent = state.device.note || 'Could not determine the on-device model status.';
+  }
+}
+
+el.mode.addEventListener('change', () => {
+  updatePolicyLine();
+  updateDeviceNote();
+});
 
 // Device capability probe.
 async function probeDevice() {
   if (typeof self.LanguageModel === 'undefined') {
+    state.device = { promptApi: false, availability: 'absent', note: '' };
     el.deviceState.textContent = 'not available';
     el.promptApi.textContent = 'absent';
-    el.deviceNote.textContent =
-      'This browser has no Chrome Prompt API. Every request will be served by Gemini in the cloud.';
+    updateDeviceNote();
     return;
   }
+  state.device.promptApi = true;
   el.promptApi.textContent = 'present';
   try {
-    const availability = await self.LanguageModel.availability();
+    const raw = await self.LanguageModel.availability(DEVICE_OPTIONS);
+    const availability = normalizeAvailability(raw);
+    state.device.availability = availability;
+    state.device.note = '';
     el.deviceState.textContent = availability;
-    if (availability === 'downloadable') {
-      el.deviceNote.textContent = 'The on-device model can be downloaded (a few hundred MB, one time).';
-      el.downloadModel.hidden = false;
-    } else if (availability === 'downloading') {
-      el.deviceNote.textContent = 'Model download in progress — requests fall back to cloud until it finishes.';
-    } else if (availability === 'available') {
-      el.deviceNote.textContent = 'On-device model ready. Requests marked “on-device” never leave this machine.';
-    } else {
-      el.deviceNote.textContent =
-        'Chrome reports the on-device model as unavailable on this build. Requests fall back to Gemini in the cloud.';
-    }
-    debug(`LanguageModel.availability() = ${availability}`);
+    el.downloadModel.hidden = availability !== 'downloadable';
+    updateDeviceNote();
+    debug(`LanguageModel.availability() = ${raw} → ${availability}`);
   } catch (err) {
+    state.device.availability = 'probe failed';
+    state.device.note = String(err?.message || err);
     el.deviceState.textContent = 'probe failed';
-    el.deviceNote.textContent = String(err?.message || err);
+    updateDeviceNote();
   }
 }
 probeDevice();
@@ -213,17 +329,23 @@ el.downloadModel.addEventListener('click', async () => {
   el.downloadModel.disabled = true;
   el.downloadModel.textContent = 'Downloading…';
   try {
-    await self.LanguageModel.create({
+    const session = await self.LanguageModel.create({
+      ...DEVICE_OPTIONS,
       monitor(m) {
         m.addEventListener('downloadprogress', (e) => {
+          state.device.availability = 'downloading';
           el.deviceState.textContent = `downloading ${Math.round(e.loaded * 100)}%`;
+          updateDeviceNote();
         });
       },
     });
+    session.destroy?.();
     await probeDevice();
   } catch (err) {
+    state.device.availability = 'download failed';
+    state.device.note = String(err?.message || err);
     el.deviceState.textContent = 'download failed';
-    el.deviceNote.textContent = String(err?.message || err);
+    updateDeviceNote();
   } finally {
     el.downloadModel.disabled = false;
     el.downloadModel.textContent = 'Download on-device model';
@@ -241,6 +363,7 @@ el.forceDevice.addEventListener('change', () => {
     el.mode.value = 'PREFER_ON_DEVICE';
     updatePolicyLine();
   }
+  updateDeviceNote();
   debug(`force on-device = ${state.forceDevice}`);
 });
 
@@ -261,21 +384,39 @@ Conclusion: the river meadow remains the primary foraging corridor. The churchya
 el.loadExample.addEventListener('click', () => {
   el.docTitle.value = EXAMPLE.title;
   el.docText.value = EXAMPLE.text;
+  markDocumentChanged();
   updateDocStats();
 });
 
-el.docText.addEventListener('input', updateDocStats);
+el.docText.addEventListener('input', () => {
+  updateDocStats();
+  markDocumentChanged();
+});
 updateDocStats();
 
 async function readFile(file) {
-  const text = await file.text();
-  el.docText.value = text.slice(0, 200000);
-  if (!el.docTitle.value) {
-    el.docTitle.value = file.name.replace(/\.[^.]+$/, '').slice(0, 120);
+  const textLike = /\.(txt|md|markdown|csv|tsv|json|log)$/i.test(file.name) || (file.type || '').startsWith('text/');
+  if (!textLike) {
+    el.dropHint.textContent = `${file.name} is not a text file. Drop .txt, .md, .csv or .json.`;
+    return;
   }
-  el.dropHint.textContent = `Loaded ${file.name} · ${(file.size / 1024).toFixed(1)} KB`;
-  updateDocStats();
-  debug(`Loaded file ${file.name} (${file.size} bytes)`);
+  try {
+    const text = await file.text();
+    const truncated = text.length > 200000;
+    el.docText.value = text.slice(0, 200000);
+    if (!el.docTitle.value) {
+      el.docTitle.value = file.name.replace(/\.[^.]+$/, '').slice(0, 120);
+    }
+    el.dropHint.textContent =
+      `Loaded ${file.name} · ${(file.size / 1024).toFixed(1)} KB` +
+      (truncated ? ' · truncated to 200,000 characters' : '');
+    markDocumentChanged();
+    updateDocStats();
+    debug(`Loaded file ${file.name} (${file.size} bytes)${truncated ? ' — truncated' : ''}`);
+  } catch (err) {
+    el.dropHint.textContent = `Could not read ${file.name}: ${err?.message || err}`;
+    debug(`file error: ${err?.message || err}`);
+  }
 }
 
 el.dropzone.addEventListener('click', (event) => {
@@ -323,8 +464,20 @@ el.run.addEventListener('click', async () => {
   el.run.disabled = true;
   el.run.textContent = 'Working…';
   el.composeStatus.textContent = '';
+
+  // Clear the previous result before starting: a failed run must not leave an
+  // old summary, badge or Save button looking like the new answer.
+  state.last = null;
   el.answer.hidden = true;
   el.answerEmpty.hidden = true;
+  clearBadge(el.summaryBadge);
+  clearBadge(el.answerBadge);
+  el.summaryLatency.textContent = '';
+  el.summaryPath.textContent = '';
+  el.summaryBody.textContent = '';
+  el.answerLatency.textContent = '';
+  el.answerText.textContent = '';
+  el.save.disabled = true;
   el.resultCard.hidden = false;
   setProgress(0.02);
 
@@ -347,12 +500,36 @@ el.run.addEventListener('click', async () => {
 
     setProgress(1, false);
     renderSummary(result, text, mode.key);
-    const failed = result.perCall.filter((c) => c.source === 'ERROR').length;
-    el.composeStatus.textContent =
-      `Done: ${result.chunks} of ${result.totalChunks} chunk${result.totalChunks === 1 ? '' : 's'} summarised` +
-      (result.truncated ? ' (document truncated to the chunk cap)' : '') +
-      (failed ? ` · ${failed} call(s) failed` : '') +
-      '.';
+
+    if (el.docText.value.trim() !== text) {
+      // The user edited the document while the request was in flight. Keep the
+      // result visible for comparison, but do not attach it to the new text.
+      state.last = null;
+      el.save.disabled = true;
+      el.answer.hidden = true;
+      el.answerEmpty.hidden = true;
+      el.composeStatus.textContent =
+        'Document changed during the run — summarise again before asking or saving.';
+      debug('document changed during summary; result detached');
+    } else {
+      const summarised = result.chunks - result.mapFailures;
+      let status;
+      if (result.mapFailures || result.reduceFailed) {
+        const parts = [
+          `Partial: ${summarised} of ${result.chunks} part${result.chunks === 1 ? '' : 's'} summarised`,
+        ];
+        if (result.mapFailures) parts.push(`${result.mapFailures} failed`);
+        if (result.reduceFailed) parts.push('merge failed; showing the part summaries');
+        status = `${parts.join(' · ')}.`;
+      } else {
+        status = `Done: ${result.chunks} of ${result.totalChunks} chunk${result.totalChunks === 1 ? '' : 's'} summarised.`;
+      }
+      if (result.truncated) {
+        status += ` Summary truncated to ${result.chunks} of ${result.totalChunks} chunks; questions still search the whole document.`;
+      }
+      el.composeStatus.textContent = status;
+    }
+
     debug(
       `summary: requested ${mode.key} → ${result.source} · ${result.perCall
         .map((c) => `${c.source}/${c.latencyMs}ms`)
@@ -360,8 +537,9 @@ el.run.addEventListener('click', async () => {
     );
   } catch (err) {
     setProgress(0, false);
-    el.composeStatus.textContent = `Failed: ${err?.message || err}`;
-    debug(`summary error: ${err?.message || err}`);
+    el.resultCard.hidden = true;
+    el.composeStatus.textContent = `Failed: ${friendlyError(err)}`;
+    debug(`summary error: ${err?.code || ''} ${err?.message || err}`);
   } finally {
     state.busy = false;
     el.run.disabled = false;
@@ -372,25 +550,32 @@ el.run.addEventListener('click', async () => {
 function renderSummary(result, text, requestedMode) {
   const deviceCalls = result.perCall.filter((c) => c.source === 'ON_DEVICE').length;
   const cloudCalls = result.perCall.filter((c) => c.source === 'IN_CLOUD').length;
+  const totalCalls = result.perCall.length;
+  const answeredCalls = deviceCalls + cloudCalls;
+  const failedCalls = totalCalls - answeredCalls;
 
   state.last = {
     title: el.docTitle.value.trim() || 'Untitled document',
     text,
     summary: result.summary,
     source: result.source,
+    answerSource: '',
     latencyMs: result.latencyMs,
     chunks: result.chunks,
     question: '',
     answer: '',
+    failedCalls,
+    partial: result.partial,
   };
 
   setBadge(el.summaryBadge, result.source);
+  if (deviceCalls > 0) probeDevice();
   el.summaryLatency.textContent = `${fmtMs(result.latencyMs)} total`;
   el.summaryPath.innerHTML = '';
   const detail = document.createElement('span');
   detail.innerHTML =
-    `requested <code>${requestedMode}</code> · answered ${result.perCall.length} call${result.perCall.length === 1 ? '' : 's'} ` +
-    `(${deviceCalls} on-device, ${cloudCalls} cloud) · cloud model <code>${CLOUD_MODEL}</code>`;
+    `requested <code>${requestedMode}</code> · answered ${answeredCalls} of ${totalCalls} call${totalCalls === 1 ? '' : 's'} ` +
+    `(${deviceCalls} on-device, ${cloudCalls} cloud${failedCalls ? `, ${failedCalls} failed` : ''}) · cloud model <code>${CLOUD_MODEL}</code>`;
   el.summaryPath.append(detail);
 
   el.summaryBody.textContent = result.summary;
@@ -413,33 +598,59 @@ el.ask.addEventListener('click', async () => {
     el.composeStatus.textContent = 'Summarise the document first.';
     return;
   }
+  const note = state.last;
   state.busy = true;
   el.ask.disabled = true;
   el.ask.textContent = 'Asking…';
+  el.save.disabled = true;
+  clearBadge(el.answerBadge);
+  el.answerLatency.textContent = '';
+  el.answerText.textContent = '';
+  el.answer.hidden = true;
+  el.answerEmpty.hidden = true;
   const mode = currentMode();
   const config = state.config || { chunkSize: 1800, maxChunks: 6, qaContextChars: 4000 };
 
   try {
     const result = await askQuestion({
-      text: state.last.text,
+      text: note.text,
       question,
       mode: mode.value,
       chunkSize: config.chunkSize,
-      maxChunks: config.maxChunks,
       contextChars: config.qaContextChars,
     });
+    const stillCurrent = state.last === note && el.docText.value.trim() === note.text;
     setBadge(el.answerBadge, result.source);
-    el.answerLatency.textContent = `${fmtMs(result.latencyMs)} · chunks ${result.usedChunks.join(', ')}`;
+    el.answerLatency.textContent =
+      `${fmtMs(result.latencyMs)} · chunks ${result.usedChunks.join(', ')}` +
+      (stillCurrent ? '' : ' · document changed since the summary');
     el.answerText.textContent = result.text;
     el.answer.hidden = false;
     el.answerEmpty.hidden = true;
-    state.last.question = question;
-    state.last.answer = result.text;
+    if (stillCurrent) {
+      note.question = question;
+      note.answer = result.text;
+      note.answerSource = result.source;
+      el.save.disabled = false;
+    } else {
+      el.save.disabled = true;
+      debug('document changed during question; answer not attached to the note');
+    }
     debug(`ask: requested ${mode.key} → ${result.source} in ${result.latencyMs} ms`);
   } catch (err) {
-    el.answerText.textContent = `Failed: ${err?.message || err}`;
+    // A failed question is not the previous answer: clear its badge/latency so
+    // the UI never attributes a stale path or timing to the error.
+    if (state.last) {
+      state.last.answer = '';
+      state.last.answerSource = '';
+      el.save.disabled = false;
+    }
+    setBadge(el.answerBadge, 'ERROR');
+    el.answerLatency.textContent = '';
+    el.answerText.textContent = friendlyError(err);
     el.answer.hidden = false;
-    debug(`ask error: ${err?.message || err}`);
+    el.answerEmpty.hidden = true;
+    debug(`ask error: ${err?.code || ''} ${err?.message || err}`);
   } finally {
     state.busy = false;
     el.ask.disabled = false;
@@ -449,12 +660,64 @@ el.ask.addEventListener('click', async () => {
 
 // ── save / notes ──────────────────────────────────────────────────────────
 el.save.addEventListener('click', async () => {
-  if (!state.user || !state.last) return;
+  if (!state.last) return;
+  if (!state.user) {
+    el.save.textContent = 'Sign-in unavailable';
+    el.composeStatus.textContent =
+      'Not signed in — saving needs the anonymous Firebase session. Reload the page to retry.';
+    setTimeout(() => {
+      el.save.textContent = 'Save to Firestore';
+    }, 2200);
+    return;
+  }
   el.save.disabled = true;
   el.save.textContent = 'Saving…';
   try {
-    await saveNote(state.user.uid, state.last);
-    el.save.textContent = 'Saved';
+    state.last.title = el.docTitle.value.trim() || 'Untitled document';
+    const write = saveNote(state.user.uid, state.last);
+
+    // Firestore resolves addDoc after the server acknowledges the write, which
+    // never happens while offline. The note is already in the local cache, so
+    // report that honestly instead of leaving "Saving…" on screen forever.
+    if (!navigator.onLine) {
+      write.catch((err) => {
+        el.composeStatus.textContent = `Saved locally, but syncing failed: ${friendlyError(err)}`;
+        debug(`offline save sync error: ${err?.code || ''} ${err?.message || err}`);
+      });
+      el.save.textContent = 'Saved offline';
+      el.composeStatus.textContent =
+        'Saved in the local Firestore cache; it will sync when the network returns.';
+      setTimeout(() => {
+        el.save.textContent = 'Save to Firestore';
+      }, 1800);
+      return;
+    }
+
+    let writeError = null;
+    const tracked = write.catch((err) => {
+      writeError = err;
+      throw err;
+    });
+    const outcome = await Promise.race([
+      tracked.then(
+        () => 'saved',
+        () => 'failed',
+      ),
+      new Promise((resolve) => setTimeout(() => resolve('queued'), 8000)),
+    ]);
+    if (outcome === 'failed') throw writeError || new Error('Save failed');
+    if (outcome === 'queued') {
+      tracked.catch((err) => {
+        el.composeStatus.textContent = `Saved locally, but syncing failed: ${friendlyError(err)}`;
+        debug(`late save sync error: ${err?.code || ''} ${err?.message || err}`);
+      });
+      el.save.textContent = 'Saved locally';
+      el.composeStatus.textContent =
+        'Saved in the local Firestore cache; it will sync when the network returns.';
+      debug('save queued locally');
+    } else {
+      el.save.textContent = 'Saved';
+    }
     setTimeout(() => {
       el.save.textContent = 'Save to Firestore';
     }, 1800);
@@ -485,35 +748,50 @@ function renderNotes(notes) {
     load.textContent = note.title;
     load.title = note.title;
     load.addEventListener('click', () => {
+      if (state.busy) return;
       el.docTitle.value = note.title;
       el.docText.value = note.text;
       updateDocStats();
       el.resultCard.hidden = false;
+      el.composeStatus.textContent = '';
       setBadge(el.summaryBadge, note.source);
       el.summaryLatency.textContent = `${fmtMs(note.latencyMs || 0)} total`;
-      el.summaryPath.textContent = `restored from Firestore · ${note.chunks || 1} chunk(s)`;
+      el.summaryPath.textContent =
+        `restored from Firestore · ${note.chunks || 1} chunk(s)` + (note.partial ? ' · partial when saved' : '');
       el.summaryBody.textContent = note.summary;
       state.last = {
         title: note.title,
         text: note.text,
         summary: note.summary,
         source: note.source,
+        answerSource: note.answerSource || '',
         latencyMs: note.latencyMs || 0,
         chunks: note.chunks || 1,
+        partial: Boolean(note.partial),
         question: note.question || '',
         answer: note.answer || '',
       };
       if (note.answer) {
-        setBadge(el.answerBadge, note.source);
+        // Older notes did not store the answer path. Say so instead of
+        // reusing the summary path, which may be a different model.
+        if (note.answerSource) {
+          setBadge(el.answerBadge, note.answerSource);
+        } else {
+          el.answerBadge.className = 'badge unknown';
+          el.answerBadge.textContent = 'not recorded';
+        }
         el.answerLatency.textContent = 'saved answer';
         el.answerText.textContent = note.answer;
         el.answer.hidden = false;
         el.answerEmpty.hidden = true;
       } else {
+        clearBadge(el.answerBadge);
+        el.answerLatency.textContent = '';
         el.answer.hidden = true;
         el.answerEmpty.hidden = false;
       }
-      if (note.question) el.question.value = note.question;
+      el.question.value = note.question || '';
+      el.save.disabled = true;
       window.scrollTo({ top: 0, behavior: 'smooth' });
     });
 
@@ -542,9 +820,22 @@ function renderNotes(notes) {
 
 // Kick off auth UI state even if the network is slow.
 setTimeout(() => {
-  if (!state.user) {
+  if (!state.user && !state.authError) {
     el.authLabel.textContent = 'offline (no session)';
     el.authState.textContent = 'anonymous sign-in pending';
   }
 }, 6000);
+
+// ── offline app shell ─────────────────────────────────────────────────────
+// Firestore's IndexedDB cache only helps if the page itself can load. The
+// service worker pre-caches index.html and the hashed Vite assets, then serves
+// the cached shell for navigations when the network is down.
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+  addEventListener('load', () => {
+    navigator.serviceWorker
+      .register('/sw.js', { updateViaCache: 'none' })
+      .then((registration) => debug(`Service worker: ${registration.scope}`))
+      .catch((err) => debug(`Service worker registration failed: ${err?.message || err}`));
+  });
+}
 
